@@ -31,14 +31,17 @@ def panel_request(method: str, path: str, role: str) -> dict:
     return result
 
 
-def decide_approval(request_id: int, decision: str, role: str) -> None:
+def decide_approval(request_id: int, target_id: str, decision: str, role: str) -> None:
     label = "승인" if decision == "approve" else "거절"
     try:
-        panel_request("POST", f"/approvals/{request_id}/{decision}", role)
+        result = panel_request("POST", f"/approvals/{request_id}/{decision}", role)
     except requests.RequestException as exc:
         st.session_state.approval_feedback = ("error", f"#{request_id} {label} 실패 · {exc}")
-    else:
-        st.session_state.approval_feedback = ("success", f"#{request_id} {label} 완료")
+        return
+    message = f"#{request_id} {label} 완료"
+    if change := result.get("change"):
+        message += f" · {target_id} {change['from']} → {change['to']}"
+    st.session_state.approval_feedback = ("success", message)
 
 
 def show_approvals(role: str) -> None:
@@ -70,8 +73,16 @@ def show_approvals(role: str) -> None:
                 label,
                 key=f"{decision}_{request_id}",
                 on_click=decide_approval,
-                args=(request_id, decision, role),
+                args=(request_id, item["target_id"], decision, role),
             )
+
+
+def trace_title(steps: list[dict], trace_id: str) -> str:
+    """실행 기록 펼침 제목. 첫 단계(invoke_agent)에 저장된 질문을 쓰고, 없으면 trace_id."""
+    question = next((s.get("output_summary") for s in steps if s["span_type"] == "invoke_agent"), None)
+    if not question or question == "에이전트 실행 시작":  # 이 변경 전에 저장된 기록
+        return trace_id
+    return question if len(question) <= 40 else question[:40] + "…"
 
 
 def show_traces(role: str) -> None:
@@ -91,11 +102,14 @@ def show_traces(role: str) -> None:
         traces.setdefault(item["trace_id"], []).append(item)
 
     for trace_id, steps in reversed(list(traces.items())):
-        with st.expander(f"{trace_id} · {len(steps)}단계"):
-            for step in sorted(steps, key=lambda item: item["step"]):
+        steps = sorted(steps, key=lambda item: item["step"])
+        with st.expander(f"{trace_title(steps, trace_id)} · {len(steps)}단계"):
+            st.caption(trace_id)
+            for step in steps:
                 name = step.get("tool_name") or step["span_type"]
                 st.text(f"{step['step']}. {name}")
-                if summary := step.get("output_summary"):
+                summary = step.get("output_summary")
+                if summary and step["span_type"] != "invoke_agent":  # 질문은 제목에 표시함
                     st.text(summary)
                 if decision := step.get("policy_decision"):
                     st.text(f"정책 판정: {decision}")

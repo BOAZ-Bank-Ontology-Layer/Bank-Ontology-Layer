@@ -72,7 +72,7 @@ def run_agent(question: str, role: str, session_id: str) -> dict:
         )
         return arguments, output
 
-    record("invoke_agent", "에이전트 실행 시작")
+    record("invoke_agent", question)  # 실행 기록 패널에서 질문별 제목으로 사용
     _, ontology = run_tool("describe_ontology", "{}")
     system_prompt = f"{SYSTEM_PROMPT}\n현재 사용자 역할은 {role}입니다."
     if "detail" not in ontology:
