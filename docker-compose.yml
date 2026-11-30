@@ -52,20 +52,24 @@ services:
       - service
 
   # 평가 (담당: 지영). 평소 docker compose up에는 포함되지 않고 실행할 때만 띄움
-  #   docker compose run --rm eval            # 조건 A·B 각 3회
-  #   docker compose run --rm eval --dry-run  # LLM 없이 채점기 확인
+  #   docker compose run --rm eval            # 조건 A·B·C 각 3회 (C는 service가 떠 있어야 함)
+  #   docker compose run --rm eval --dry-run  # LLM 없이 A·B 채점기 확인
   #   docker compose run --rm eval --final    # 최종 결과 (eval/results/, git에 올림)
   eval:
     build:
       context: .
       dockerfile: eval/Dockerfile
     env_file: .env
+    environment:
+      ONTOLOGY_API_URL: http://service:8000
     volumes:
       - ./eval/runs:/app/eval/runs
       - ./eval/results:/app/eval/results
     depends_on:
       seed:
         condition: service_completed_successfully
+      service:
+        condition: service_started
     profiles: ["eval"]
 
 volumes:

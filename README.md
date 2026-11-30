@@ -25,13 +25,13 @@ app (Streamlit) → agent (LLM 도구 호출) → service (Ontology Service, Fas
 
 같은 질문 27개를 세 가지 방식으로 3회씩 실행해 정답률을 비교함 (`eval/`, 모델 gpt-6-luna).
 
-| 조건 | LLM에게 주는 것 | SQL 작성 | 정답률 |
-| --- | --- | --- | --- |
-| A | 테이블 구조 | LLM | 33% (9/27) |
-| B | 테이블 구조 + 정의 문서 | LLM | 100% (27/27) |
-| C | 온톨로지 도구 | Ontology Service | 측정 중 |
+| 조건 | LLM에게 주는 것 | SQL 작성 | 정답률 | 질문당 입력 토큰 | 질문당 소요 시간 |
+| --- | --- | --- | --- | --- | --- |
+| A | 테이블 구조 | LLM | 35% (28/81) | 343 | 1.6초 |
+| B | 테이블 구조 + 정의 문서 | LLM | 100% (81/81) | 1,191 | 1.6초 |
+| C | 온톨로지 도구 | Ontology Service | 100% (81/81) | 4,195 | 3.3초 |
 
-A는 코드값·명의인·취소 거래·금액 방향 함정이 있는 문항을 모두 틀림 (예: 활성 고객 165명 → 278명, 9월 순입금액 389,638,000원 → 0원). B는 정의 문서를 읽은 LLM이 SQL을 직접 쓰는 방식이고, C는 정의대로 서비스가 SQL을 만들며 역할별 정책·승인·실행 기록을 함께 제공함. 대신 C는 질문당 LLM 호출과 입력이 더 많음. C 정답률은 측정 후 추가함.
+A는 코드값·명의인·시스템 거래·금액 방향 함정이 있는 문항을 모두 틀림 (예: 활성 고객 165명 → 278명, 9월 순입금액 389,638,000원 → 0원). SQL 오류는 0건으로, 틀린 값이 오류 없이 나옴. B는 정의 문서를 읽은 LLM이 SQL을 직접 쓰는 방식이고, C는 정의대로 서비스가 SQL을 만들어 81회 모두 서비스 결과에 정답이 있었으며 역할별 정책·승인·실행 기록을 함께 제공함. 대신 C는 질문당 LLM 호출(2.1회)과 입력 토큰이 더 많음. 태그별 결과와 그래프는 [`eval/README.md`](eval/README.md) 참고.
 
 ---
 
@@ -86,7 +86,7 @@ LLM_API_KEY=sk-...
 | 정답 대조 | `DATABASE_URL=postgresql://bank:bank@localhost:5433/bank python eval/check_layer.py` | 평가 질문 27개를 이상적인 도구 호출로 실행해 정답과 비교 (로컬 Python 필요) |
 | 시연 시나리오 점검 | `docker compose exec app python app/check_demo.py` | 시나리오 10개, LLM 없이 |
 | 시연 시나리오 점검 (LLM) | `docker compose exec app python app/check_demo.py --llm` | 답변의 핵심 값·마스킹까지 확인 |
-| A·B 평가 | `docker compose run --rm eval` | 조건별 3회, `--final`이면 `eval/results/`에 저장 |
+| A·B·C 평가 | `docker compose run --rm eval` | 조건별 3회, `--final`이면 `eval/results/`에 저장. 표·그래프는 `python eval/report.py <결과 파일>` |
 
 시나리오 점검과 시연은 계좌 상태를 실제로 바꾸므로, 다시 하기 전에 `docker compose down -v`로 초기화함. 자세한 순서는 [`docs/demo-check.md`](docs/demo-check.md) 참고.
 
