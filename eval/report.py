@@ -7,6 +7,7 @@
   <결과파일>_report.md        조건별 정답률·비용 표, 함정 태그별 정답률 표
   <결과파일>_summary.png      조건별 정답률 / 질문당 입력 토큰 / 질문당 소요 시간
   <결과파일>_tags.png         함정 태그별 정답률
+  <결과파일>_heatmap.png      발표용 함정별 정답률 히트맵 (HEATMAP_ROWS의 행만)
 """
 
 from __future__ import annotations
@@ -28,6 +29,18 @@ LABELS = {"A": "A 스키마만", "B": "B 정의 문서", "C": "C 온톨로지 �
 TEXT, SUBTLE, GRID = "#191919", "#666666", "#e5e5e5"
 # 도구 유형 태그(questions.yaml tags 첫 값)와 대조군은 함정이 아니라 표에서 따로 묶음
 TOOL_TAGS = ["metric", "search", "link"]
+# 발표 슬라이드(평가) 함정 표와 같은 행·이름 (태그 → 표시 이름)
+HEATMAP_ROWS = [
+    ("코드값", "코드값 (IN/OUT, A/D/C)"),
+    ("명의인", "명의인 (대리인 제외)"),
+    ("시스템거래", "시스템 거래 (이자·수수료 제외)"),
+    ("취소", "취소 거래 제외"),
+    ("금액방향", "금액 방향 (출금은 빼기)"),
+    ("날짜", "날짜 형식"),
+    ("대조군", "함정 없는 대조군"),
+]
+# 순차 색 (0% 연함 → 100% 진함, 한 가지 색상)
+HEAT_LOW, HEAT_HIGH = "#cce3fd", "#0e3d7e"
 
 
 def use_korean_font() -> None:
@@ -160,6 +173,34 @@ def plot_tags(path: Path, tags: dict, conditions: list[str]) -> None:
     plt.close(fig)
 
 
+def plot_heatmap(path: Path, tags: dict, conditions: list[str]) -> None:
+    from matplotlib.colors import LinearSegmentedColormap
+
+    rows = [(tag, label) for tag, label in HEATMAP_ROWS if tag in tags]
+    values = [[tags[tag].get(c, (0, 0))[0] * 100 for c in conditions] for tag, _ in rows]
+    cmap = LinearSegmentedColormap.from_list("acc", [HEAT_LOW, HEAT_HIGH])
+    fig, ax = plt.subplots(figsize=(7.5, 0.62 * len(rows) + 1.2))
+    ax.imshow(values, cmap=cmap, vmin=0, vmax=100, aspect="auto")
+    for i, row in enumerate(values):
+        for j, v in enumerate(row):
+            ax.text(j, i, f"{v:.0f}%", ha="center", va="center", fontsize=12,
+                    color="white" if v >= 50 else TEXT)
+    # 칸 사이 흰 간격
+    ax.set_xticks([j - 0.5 for j in range(1, len(conditions))], minor=True)
+    ax.set_yticks([i - 0.5 for i in range(1, len(rows))], minor=True)
+    ax.grid(which="minor", color="white", linewidth=3)
+    ax.tick_params(which="both", length=0)
+    ax.set_xticks(range(len(conditions)), [LABELS[c] for c in conditions], color=TEXT, fontsize=11)
+    ax.xaxis.tick_top()
+    ax.set_yticks(range(len(rows)), [label for _, label in rows], color=TEXT, fontsize=11)
+    for side in ax.spines.values():
+        side.set_visible(False)
+    ax.set_title("함정별 정답률", loc="left", color=TEXT, fontsize=12, pad=34)
+    fig.tight_layout()
+    fig.savefig(path, dpi=200, facecolor="white")
+    plt.close(fig)
+
+
 def main() -> int:
     if len(sys.argv) != 2:
         print(__doc__)
@@ -174,10 +215,12 @@ def main() -> int:
     use_korean_font()
     st, tags = stats(records, conditions), tag_stats(records, conditions)
     stem = src.with_suffix("")
-    outputs = [Path(f"{stem}_report.md"), Path(f"{stem}_summary.png"), Path(f"{stem}_tags.png")]
+    outputs = [Path(f"{stem}_report.md"), Path(f"{stem}_summary.png"), Path(f"{stem}_tags.png"),
+               Path(f"{stem}_heatmap.png")]
     write_markdown(outputs[0], meta, st, tags, conditions)
     plot_summary(outputs[1], st, conditions)
     plot_tags(outputs[2], tags, conditions)
+    plot_heatmap(outputs[3], tags, conditions)
     for p in outputs:
         print(f"저장: {p}")
     return 0
