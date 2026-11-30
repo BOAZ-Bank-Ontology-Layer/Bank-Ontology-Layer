@@ -1,22 +1,25 @@
-"""조건 A·B 평가 자동화 (design.md 9장, eval/README.md).
+"""조건 A·B·C 평가 자동화 (design.md 9장, eval/README.md).
 
-질문별로 LLM이 SQL을 작성하고, DB에서 실행한 결과를 정답(questions.yaml의 answer)과 비교함.
-- 조건 A: 질문 + 테이블 구조
-- 조건 B: 질문 + 테이블 구조 + 정의 문서
-프롬프트 형식은 발표 데모(data/reference/generate_mock_data.py의 write_prompts)를 따르고,
-채점 방식은 발표 데모의 data/reference/check_answer.py와 같음 (1행 1열이면 그 값, 아니면 행 전체를 == 비교).
+같은 질문셋을 세 조건으로 실행해 정답(questions.yaml의 answer)과 비교함.
+- 조건 A: 질문 + 테이블 구조 → LLM이 SQL 작성, DB에서 실행한 결과를 채점
+- 조건 B: 질문 + 테이블 구조 + 정의 문서 → LLM이 SQL 작성, DB에서 실행한 결과를 채점
+- 조건 C: 에이전트(agent/loop.py의 run_agent)가 온톨로지 도구로 답함 → 최종 답변 문장을 채점
+A·B 프롬프트 형식은 발표 데모(data/reference/generate_mock_data.py의 write_prompts)를 따르고,
+A·B 채점은 발표 데모의 data/reference/check_answer.py와 같음 (1행 1열이면 그 값, 아니면 행 전체를 == 비교).
+C 채점은 시연 점검(app/check_demo.py --llm)처럼 답변에 정답 값이 들어 있는지 확인함 (answer_matches 참고).
 
 실행 (레포 루트)
-  docker compose run --rm eval                         # A·B 각 3회
+  docker compose run --rm eval                         # A·B·C 각 3회
+  docker compose run --rm eval --conditions C          # 일부 조건만
   docker compose run --rm eval --ids q01 q02 --runs 1  # 일부 문항만
-  docker compose run --rm eval --dry-run               # LLM 대신 정답 SQL로 채점기 확인 (모두 정답이어야 함)
+  docker compose run --rm eval --dry-run               # LLM 대신 정답 SQL로 A·B 채점기 확인 (모두 정답이어야 함)
   docker compose run --rm eval --final                 # 발표에 쓸 최종 실행
 
 결과 저장 위치
   eval/runs/     리허설·테스트 실행 (기본, git에 올리지 않음)
   eval/results/  --final로 실행한 최종 결과 (git에 올림)
 
-필요한 환경변수 (.env): DATABASE_URL, LLM_MODEL, LLM_API_KEY
+필요한 환경변수 (.env): DATABASE_URL, LLM_MODEL, LLM_API_KEY (C는 ONTOLOGY_API_URL도 사용)
 정답은 seed 적재 직후 기준이므로, 시연 등으로 데이터가 바뀌었다면 docker compose down -v 후 실행함.
 """
 
@@ -25,8 +28,10 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 import time
+import uuid
 from collections import defaultdict
 from datetime import datetime
 from pathlib import Path
@@ -55,8 +60,13 @@ codes:
 
 TAIL = "위 질문에 답하는 PostgreSQL SQL 쿼리 하나만 작성하세요. 설명 없이 SQL만 출력하세요."
 
-# 429(요청 제한)·5xx·네트워크 오류 재시도 횟수. A·B는 openai 라이브러리의 max_retries(지수 백오프)를 씀
+# 429(요청 제한)·5xx·네트워크 오류 재시도 횟수. A·B는 openai 라이브러리의 max_retries(지수 백오프)를 씀,
+# C는 에이전트가 requests로 호출하므로 run_c에서 같은 횟수만큼 질문 단위로 다시 실행함
 MAX_RETRIES = 5
+
+# 조건 C의 역할. teller는 마스킹·차단이 없어(ontology.yaml roles) 권한 영향 없이 정답률만 잼
+# (design.md 시연 시나리오 1·2도 teller)
+ROLE_C = "teller"
 
 
 # ---------------------------------------------------------------
@@ -192,6 +202,81 @@ def open_readonly(dsn: str) -> psycopg.Connection:
 
 
 # ---------------------------------------------------------------
+# 조건 C: 에이전트 실행과 답변 채점
+# ---------------------------------------------------------------
+
+# 답변 속 숫자 하나. 앞뒤가 영문·숫자·'-'·'.'이면 숫자로 보지 않음
+# (C00003, 110-000001, 2026-09-30, 3.9억 같은 ID·날짜·소수의 일부를 정답 숫자로 잘못 세지 않도록)
+NUMBER = re.compile(r"(?<![0-9A-Za-z.\-])\d+(?![0-9A-Za-z.\-])")
+
+
+def korean_forms(n: int) -> list[str]:
+    """억·만 단위로 쓴 같은 값 (예: 389638000 → 3억8963만8000, 3억8963만8천). 어림값(약 3.9억)은 포함하지 않음."""
+    eok, rest = divmod(n, 10**8)
+    man, il = divmod(rest, 10**4)
+    if not eok and not man:
+        return []
+    head = (f"{eok}억" if eok else "") + (f"{man}만" if man else "")
+    if not il:
+        return [head]
+    forms = [head + str(il)]
+    if il % 1000 == 0:
+        forms.append(head + f"{il // 1000}천")
+    return forms
+
+
+def answer_matches(text: str, gold) -> bool:
+    """에이전트 답변에 정답 값이 들어 있는지 (시연 점검 app/check_demo.py --llm의 방식: 공백·쉼표 무시하고 포함 여부).
+
+    - 문자열 정답(계좌번호, 지점명 등): 공백·쉼표를 뺀 답변에 그대로 들어 있으면 정답
+    - 숫자 정답: 답변 속 숫자 중 하나가 정답과 같으면 정답. 자릿수 쉼표(389,638,000)와
+      억·만 단위 표기(3억 8,963만 8,000원)는 같은 값이므로 인정하고, 어림값(약 3.9억)은 오답
+      단순 포함 비교를 쓰지 않는 이유: 정답 3이 "C00003"이나 "2026-09-30" 속 숫자와도 맞아버림
+    """
+    plain = re.sub(r"[\s,]", "", text or "")
+    if isinstance(gold, str):
+        return re.sub(r"[\s,]", "", gold) in plain
+    digits = re.sub(r"(?<=\d),(?=\d{3})", "", text or "")  # 자릿수 쉼표만 제거 (공백은 숫자 경계로 남김)
+    if any(int(m) == gold for m in NUMBER.findall(digits)):
+        return True
+    return any(re.search(re.escape(form) + r"(?!\d)", plain) for form in korean_forms(gold))
+
+
+def tool_has_answer(steps: list[dict], gold) -> bool:
+    """도구 결과(서비스 응답)에 정답 값이 있었는지. 오답 원인 구분용 참고 기록
+    (있었는데 틀림 → LLM이 결과를 잘못 옮김, 없었음 → 도구 선택·인자 문제. eval/check_layer.py의 구분과 같은 취지)."""
+    def walk(value) -> bool:
+        if isinstance(value, dict):
+            return any(walk(v) for v in value.values())
+        if isinstance(value, list):
+            return any(walk(v) for v in value)
+        if isinstance(value, bool) or value is None:
+            return False
+        return str(value) == str(gold)
+
+    return any(walk(s["output"]) for s in steps if s.get("tool") != "describe_ontology")
+
+
+def run_c(run_agent, requests_module, meter: "LLMUsageMeter", question: str, session_id: str) -> tuple[dict, int]:
+    """에이전트를 실행해 (결과, 시도 횟수)를 반환함. 429·5xx·네트워크 오류(requests 예외)면 기다렸다가 질문을 처음부터 다시 실행함.
+
+    에이전트(agent/llm.py)는 재시도가 없어 여기서 감쌈. 평가 질문은 조회만 하므로 다시 실행해도 데이터가 바뀌지 않음.
+    토큰·LLM 호출 수는 성공한 시도만 셈 (A·B도 openai 라이브러리가 재시도해 응답 1개의 usage만 남는 것과 맞춤).
+    """
+    for attempt in range(1, MAX_RETRIES + 2):
+        meter.reset()
+        try:
+            return run_agent(question, ROLE_C, session_id), attempt
+        except requests_module.RequestException as e:
+            if attempt > MAX_RETRIES:
+                raise
+            wait = min(2 ** attempt, 30)
+            print(f"  LLM 요청 실패 ({type(e).__name__}), {wait}초 후 다시 시도 ({attempt}/{MAX_RETRIES})")
+            time.sleep(wait)
+    raise AssertionError("unreachable")
+
+
+# ---------------------------------------------------------------
 # 실행과 결과 정리
 # ---------------------------------------------------------------
 
@@ -228,13 +313,18 @@ def summarize(records: list[dict], conditions: list[str]) -> None:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="조건 A·B 평가")
-    parser.add_argument("--conditions", nargs="+", default=["A", "B"], choices=["A", "B"])
+    parser = argparse.ArgumentParser(description="조건 A·B·C 평가")
+    parser.add_argument("--conditions", nargs="+", choices=["A", "B", "C"], help="기본: A B C (--dry-run이면 A B)")
     parser.add_argument("--runs", type=int, default=3)
     parser.add_argument("--ids", nargs="+", help="일부 문항만 실행 (예: q01 q02)")
-    parser.add_argument("--dry-run", action="store_true", help="LLM 대신 정답 SQL로 채점기 확인")
+    parser.add_argument("--dry-run", action="store_true", help="LLM 대신 정답 SQL로 A·B 채점기 확인")
     parser.add_argument("--final", action="store_true", help="최종 결과로 eval/results/에 저장 (기본은 eval/runs/)")
     args = parser.parse_args()
+    if args.conditions is None:
+        args.conditions = ["A", "B"] if args.dry_run else ["A", "B", "C"]
+    if args.dry_run and "C" in args.conditions:
+        # C의 LLM 없는 확인은 eval/check_layer.py(이상적인 도구 호출로 정답 대조)가 맡음
+        parser.error("--dry-run은 A·B만 지원함. C는 eval/check_layer.py로 확인")
 
     questions = yaml.safe_load(QUESTIONS_PATH.read_text(encoding="utf-8"))["questions"]
     if args.ids:
@@ -247,6 +337,15 @@ def main() -> int:
         model = os.environ["LLM_MODEL"]
         client = OpenAI(api_key=os.environ["LLM_API_KEY"], max_retries=MAX_RETRIES)
 
+    run_agent = meter = requests = None
+    if "C" in args.conditions:
+        # 에이전트 코드는 수정 없이 그대로 불러씀 (레포 루트의 agent 패키지)
+        sys.path.insert(0, str(EVAL_DIR.parent))
+        import requests  # noqa: F811
+        import agent.llm
+        from agent.loop import run_agent
+        meter = LLMUsageMeter(agent.llm)
+
     conn = open_readonly(get_dsn())
     schema = schema_ddl(conn)
     conn.rollback()
@@ -256,11 +355,12 @@ def main() -> int:
         print("--final은 --dry-run과 함께 쓸 수 없어 eval/runs/에 저장함")
     out_dir = RESULTS_DIR if args.final and not args.dry_run else RUNS_DIR
     out_dir.mkdir(exist_ok=True)
-    prefix = "dryrun" if args.dry_run else "ab"
+    prefix = "dryrun" if args.dry_run else "".join(args.conditions).lower()  # 예: abc, c
     out = out_dir / f"{prefix}_{datetime.now():%Y%m%d_%H%M%S}.json"
     meta = {"started_at": datetime.now().isoformat(timespec="seconds"), "model": model,
             "conditions": args.conditions, "runs": args.runs, "dry_run": args.dry_run,
-            "common_header": COMMON_HEADER, "finished": False}
+            "common_header": COMMON_HEADER, "role_c": ROLE_C if "C" in args.conditions else None,
+            "finished": False}
     records = []
 
     def save() -> None:
@@ -271,6 +371,30 @@ def main() -> int:
     for cond in args.conditions:
         for run in range(1, args.runs + 1):
             for q in questions:
+                if cond == "C":
+                    session_id = f"eval-c{run}-{q['id']}-{uuid.uuid4().hex[:8]}"  # 질문마다 새 세션
+                    t0 = time.perf_counter()
+                    result, attempts = run_c(run_agent, requests, meter, q["question"], session_id)
+                    latency = time.perf_counter() - t0
+                    steps = result["steps"]
+                    correct = answer_matches(result["answer"], q["answer"])
+                    records.append({
+                        "condition": cond, "run": run, "id": q["id"], "tags": q["tags"],
+                        "answer": q["answer"], "value": result["answer"], "correct": correct, "error": None,
+                        "sql": "\n\n".join(s["output"]["sql"] for s in steps if s["output"].get("sql")) or None,
+                        "latency_s": round(latency, 3),
+                        # 도구 호출 수: LLM이 고른 도구 호출만 셈 (run_agent가 시작할 때 자동으로 부르는 describe_ontology 제외)
+                        "llm_calls": meter.calls, "tool_calls": len(steps),
+                        "prompt_tokens": meter.prompt_tokens, "completion_tokens": meter.completion_tokens,
+                        "tool_has_answer": tool_has_answer(steps, q["answer"]), "attempts": attempts,
+                        "trace_id": result.get("trace_id"),
+                        "steps": [{"tool": s["tool"], "input": s["input"], "output": s["output"]} for s in steps],
+                    })
+                    save()
+                    print(f"{cond} {run}회 {q['id']} {'O' if correct else 'X'}  답변={result['answer']!r:.60}"
+                          f"  정답={q['answer']!r}  도구 {len(steps)}회")
+                    continue
+
                 prompt = build_prompt(cond, schema, definitions, q["question"])
                 t0 = time.perf_counter()
                 if args.dry_run:
