@@ -119,14 +119,48 @@ def build_prompt(condition: str, schema: str, definitions: str, question: str) -
 # LLM 호출과 SQL 실행·채점
 # ---------------------------------------------------------------
 
-def ask_llm(client, model: str, prompt: str) -> str:
-    # 요청 옵션은 조건 C(agent/llm.py)와 같게 맞춤
+def ask_llm(client, model: str, prompt: str) -> tuple[str, dict]:
+    """(답변 텍스트, 토큰 사용량)을 반환함. 요청 옵션은 조건 C(agent/llm.py)와 같게 맞춤."""
     response = client.chat.completions.create(
         model=model,
         messages=[{"role": "user", "content": prompt}],
         reasoning_effort="none",
     )
-    return response.choices[0].message.content or ""
+    usage = {
+        "prompt_tokens": response.usage.prompt_tokens if response.usage else None,
+        "completion_tokens": response.usage.completion_tokens if response.usage else None,
+    }
+    return response.choices[0].message.content or "", usage
+
+
+class LLMUsageMeter:
+    """조건 C용: agent.llm 모듈이 쓰는 requests만 감싸서 LLM 응답의 usage를 합산함.
+
+    에이전트 코드(agent/llm.py, agent/loop.py)는 수정하지 않음. 한 질문에서 LLM을 여러 번 부르므로
+    호출 수와 토큰을 질문 단위로 더함 (질문마다 reset).
+    """
+
+    def __init__(self, llm_module):
+        self._real = llm_module.requests
+        llm_module.requests = self  # agent.llm 안의 requests.post만 이 객체를 거치게 됨
+        self.reset()
+
+    def reset(self) -> None:
+        self.calls, self.prompt_tokens, self.completion_tokens = 0, 0, 0
+
+    def post(self, *args, **kwargs):
+        response = self._real.post(*args, **kwargs)
+        self.calls += 1
+        try:
+            usage = response.json().get("usage") or {}
+        except ValueError:
+            usage = {}
+        self.prompt_tokens += usage.get("prompt_tokens") or 0
+        self.completion_tokens += usage.get("completion_tokens") or 0
+        return response
+
+    def __getattr__(self, name):  # requests의 나머지 기능(예외 클래스 등)은 그대로 전달
+        return getattr(self._real, name)
 
 
 def extract_sql(text: str) -> str:
@@ -168,12 +202,18 @@ def pad(text: str, width: int) -> str:
 
 
 def summarize(records: list[dict], conditions: list[str]) -> None:
-    print("\n[조건별 정답률]")
+    def avg(rs: list[dict], key: str) -> float:
+        values = [r[key] for r in rs if r.get(key) is not None]
+        return sum(values) / len(values) if values else 0.0
+
+    print("\n[조건별 정답률과 비용]  (평균은 질문 1개 기준)")
     for cond in conditions:
         rs = [r for r in records if r["condition"] == cond]
         ok = sum(r["correct"] for r in rs)
-        latency = sum(r["latency_s"] for r in rs) / len(rs)
-        print(f"  {cond}: {ok}/{len(rs)} ({ok / len(rs):.0%})  평균 소요 {latency:.2f}초")
+        print(f"  {cond}: {ok}/{len(rs)} ({ok / len(rs):.0%})"
+              f"  소요 {avg(rs, 'latency_s'):.2f}초"
+              f"  LLM 호출 {avg(rs, 'llm_calls'):.1f}회  도구 호출 {avg(rs, 'tool_calls'):.1f}회"
+              f"  입력 토큰 {avg(rs, 'prompt_tokens'):,.0f}  출력 토큰 {avg(rs, 'completion_tokens'):,.0f}")
 
     print("\n[태그별 정답률]  (태그 정의는 questions.yaml 상단 주석 참고)")
     by_tag: dict[str, dict[str, list[bool]]] = defaultdict(lambda: defaultdict(list))
@@ -233,7 +273,10 @@ def main() -> int:
             for q in questions:
                 prompt = build_prompt(cond, schema, definitions, q["question"])
                 t0 = time.perf_counter()
-                raw = q["answer_sql"] if args.dry_run else ask_llm(client, model, prompt)
+                if args.dry_run:
+                    raw, usage = q["answer_sql"], {"prompt_tokens": 0, "completion_tokens": 0}
+                else:
+                    raw, usage = ask_llm(client, model, prompt)
                 latency = time.perf_counter() - t0
                 sql = extract_sql(raw)
                 value, error = run_sql(conn, sql)
@@ -242,6 +285,7 @@ def main() -> int:
                     "condition": cond, "run": run, "id": q["id"], "tags": q["tags"],
                     "answer": q["answer"], "value": value, "correct": correct, "error": error,
                     "sql": sql, "latency_s": round(latency, 3),
+                    "llm_calls": 0 if args.dry_run else 1, "tool_calls": 0, **usage,
                 })
                 save()
                 mark = "O" if correct else "X"
