@@ -55,6 +55,9 @@ codes:
 
 TAIL = "위 질문에 답하는 PostgreSQL SQL 쿼리 하나만 작성하세요. 설명 없이 SQL만 출력하세요."
 
+# 429(요청 제한)·5xx·네트워크 오류 재시도 횟수. A·B는 openai 라이브러리의 max_retries(지수 백오프)를 씀
+MAX_RETRIES = 5
+
 
 # ---------------------------------------------------------------
 # 프롬프트
@@ -202,14 +205,29 @@ def main() -> int:
     if not args.dry_run:
         from openai import OpenAI  # dry-run에서는 필요 없음
         model = os.environ["LLM_MODEL"]
-        client = OpenAI(api_key=os.environ["LLM_API_KEY"])
+        client = OpenAI(api_key=os.environ["LLM_API_KEY"], max_retries=MAX_RETRIES)
 
     conn = open_readonly(get_dsn())
     schema = schema_ddl(conn)
     conn.rollback()
 
+    # 결과 파일은 시작할 때 정하고 문항마다 다시 저장함 (중간에 멈춰도 그때까지 결과가 남음)
+    if args.final and args.dry_run:
+        print("--final은 --dry-run과 함께 쓸 수 없어 eval/runs/에 저장함")
+    out_dir = RESULTS_DIR if args.final and not args.dry_run else RUNS_DIR
+    out_dir.mkdir(exist_ok=True)
+    prefix = "dryrun" if args.dry_run else "ab"
+    out = out_dir / f"{prefix}_{datetime.now():%Y%m%d_%H%M%S}.json"
+    meta = {"started_at": datetime.now().isoformat(timespec="seconds"), "model": model,
+            "conditions": args.conditions, "runs": args.runs, "dry_run": args.dry_run,
+            "common_header": COMMON_HEADER, "finished": False}
     records = []
-    started = datetime.now().isoformat(timespec="seconds")
+
+    def save() -> None:
+        out.write_text(json.dumps({"meta": meta, "records": records},
+                                  ensure_ascii=False, indent=2, default=str), encoding="utf-8")
+
+    print(f"결과 파일: {out.relative_to(EVAL_DIR.parent)} (문항마다 저장)")
     for cond in args.conditions:
         for run in range(1, args.runs + 1):
             for q in questions:
@@ -225,6 +243,7 @@ def main() -> int:
                     "answer": q["answer"], "value": value, "correct": correct, "error": error,
                     "sql": sql, "latency_s": round(latency, 3),
                 })
+                save()
                 mark = "O" if correct else "X"
                 print(f"{cond} {run}회 {q['id']} {mark}  결과={value!r:.40}  정답={q['answer']!r}"
                       + (f"  ({error})" if error else ""))
@@ -232,17 +251,8 @@ def main() -> int:
 
     summarize(records, args.conditions)
 
-    if args.final and args.dry_run:
-        print("--final은 --dry-run과 함께 쓸 수 없어 eval/runs/에 저장함")
-    out_dir = RESULTS_DIR if args.final and not args.dry_run else RUNS_DIR
-    out_dir.mkdir(exist_ok=True)
-    prefix = "dryrun" if args.dry_run else "ab"
-    out = out_dir / f"{prefix}_{datetime.now():%Y%m%d_%H%M%S}.json"
-    out.write_text(json.dumps({
-        "meta": {"started_at": started, "model": model, "conditions": args.conditions,
-                 "runs": args.runs, "dry_run": args.dry_run, "common_header": COMMON_HEADER},
-        "records": records,
-    }, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
+    meta["finished"] = True  # 끝까지 실행됐는지 표시 (중간에 멈춘 파일은 False로 남음)
+    save()
     print(f"\n결과 저장: {out.relative_to(EVAL_DIR.parent)}")
     return 0
 
