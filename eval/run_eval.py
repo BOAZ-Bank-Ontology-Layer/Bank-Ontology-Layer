@@ -257,6 +257,24 @@ def tool_has_answer(steps: list[dict], gold) -> bool:
     return any(walk(s["output"]) for s in steps if s.get("tool") != "describe_ontology")
 
 
+def wait_for_service(requests_module, timeout_s: int = 60) -> None:
+    """C 시작 전에 Ontology Service가 응답할 때까지 기다림 (compose의 depends_on은 컨테이너 시작만 보장함).
+
+    서비스가 안 떠 있으면 에이전트가 도구 오류를 받은 채 답해 오답으로 기록되므로, 평가를 시작하지 않음.
+    """
+    url = os.getenv("ONTOLOGY_API_URL", "http://localhost:8001").rstrip("/") + "/health"
+    deadline = time.monotonic() + timeout_s
+    while True:
+        try:
+            if requests_module.get(url, timeout=5).json().get("status") == "ok":
+                return
+        except (requests_module.RequestException, ValueError):
+            pass
+        if time.monotonic() > deadline:
+            sys.exit(f"Ontology Service에 연결할 수 없음 ({url}). docker compose up 상태 확인")
+        time.sleep(2)
+
+
 def run_c(run_agent, requests_module, meter: "LLMUsageMeter", question: str, session_id: str) -> tuple[dict, int]:
     """에이전트를 실행해 (결과, 시도 횟수)를 반환함. 429·5xx·네트워크 오류(requests 예외)면 기다렸다가 질문을 처음부터 다시 실행함.
 
@@ -345,6 +363,7 @@ def main() -> int:
         import agent.llm
         from agent.loop import run_agent
         meter = LLMUsageMeter(agent.llm)
+        wait_for_service(requests)
 
     conn = open_readonly(get_dsn())
     schema = schema_ddl(conn)
