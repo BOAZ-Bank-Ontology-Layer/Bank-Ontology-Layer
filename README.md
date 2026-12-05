@@ -34,6 +34,12 @@ app (Streamlit) → agent (LLM 도구 호출) → service (Ontology Service, Fas
 A는 코드값·명의인·시스템 거래·금액 방향 함정이 있는 문항을 모두 틀림 (예: 활성 고객 165명 → 278명, 9월 순입금액 389,638,000원 → 0원). SQL 오류는 0건으로, 틀린 값이 오류 없이 나옴. B는 정의 문서를 읽은 LLM이 SQL을 직접 쓰는 방식이고, C는 정의대로 서비스가 SQL을 만들어 81회 모두 서비스 결과에 정답이 있었으며 역할별 정책·승인·실행 기록을 함께 제공함. 대신 C는 질문당 LLM 호출(2.1회)과 입력 토큰이 더 많음. 태그별 결과와 그래프는 [`eval/README.md`](eval/README.md) 참고.
 
 ---
+## 발표 자료
+
+| 자료 | 파일 |
+| --- | --- |
+| 발표자료 (PDF) | [bank-ontology-layer-slides.pdf](docs/presentation/bank-ontology-layer-slides.pdf) |
+| 시연 영상 | [bank-ontology-layer-demo.mp4](docs/presentation/bank-ontology-layer-demo.mp4) |
 
 ## 실행 방법
 
