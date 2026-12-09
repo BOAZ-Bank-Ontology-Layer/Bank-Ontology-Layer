@@ -1,0 +1,49 @@
+# 프로젝트 소개 페이지를 GitHub Pages에 배포함
+# site/의 페이지에 발표자료·시연 영상(docs/presentation)과 평가 그래프(eval/results)를 함께 묶어서 올림
+name: Deploy project page
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "site/**"
+      - "docs/presentation/**"
+      - "eval/results/**"
+      - ".github/workflows/pages.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build site
+        run: |
+          mkdir -p _site/assets/media _site/assets/results
+          cp -r site/. _site/
+          cp docs/presentation/bank-ontology-layer-demo.mp4 _site/assets/media/
+          cp docs/presentation/bank-ontology-layer-slides.pdf _site/assets/media/
+          cp eval/results/abc_20261130_073357_summary.png _site/assets/results/summary.png
+          cp eval/results/abc_20261130_073357_heatmap.png _site/assets/results/heatmap.png
+
+      - uses: actions/configure-pages@v5
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+      - id: deployment
+        uses: actions/deploy-pages@v4
