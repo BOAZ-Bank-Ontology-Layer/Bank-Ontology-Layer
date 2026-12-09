@@ -5,6 +5,8 @@ AI 에이전트를 위한 은행 데이터 온톨로지 레이어 — BOAZ 27기
 
 LLM 에이전트가 DB에 직접 SQL을 쓰지 않고, 온톨로지 레이어가 제공하는 도구로만 데이터를 조회·수정하도록 만드는 프로젝트임. 비즈니스 용어·코드값·조인 경로는 `ontology/ontology.yaml`에 한 번만 정의하고, 역할별 마스킹과 액션 승인은 서비스 계층에서 처리함.
 
+프로젝트 페이지: https://boaz-bank-ontology-layer.github.io/Bank-Ontology-Layer/
+
 ```
 app (Streamlit) → agent (LLM 도구 호출) → service (Ontology Service, FastAPI) → db (PostgreSQL)
 ```
